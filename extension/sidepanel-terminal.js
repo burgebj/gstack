@@ -1,21 +1,21 @@
 /**
- * Terminal sidebar tab — interactive Claude Code PTY in xterm.js.
+ * Terminal sidebar tab — interactive coding-agent PTY in xterm.js.
  *
  * Lifecycle (per plan + codex review):
  *   1. Sidebar opens. Terminal is the default-active tab.
- *   2. Bootstrap card shows "Press any key to start Claude Code."
+ *   2. Bootstrap card shows the active agent status. Codex is the default.
  *   3. On first keystroke (lazy spawn — codex finding #8): the extension
  *      a) POSTs /pty-session on the browse server with the AUTH_TOKEN to
  *         mint a short-lived HttpOnly cookie scoped to the terminal-agent.
  *      b) Opens ws://127.0.0.1:<terminalPort>/ws — the cookie travels
  *         automatically. Terminal-agent validates the cookie + the
  *         chrome-extension:// Origin (codex finding #9), then spawns
- *         claude in a PTY.
+ *         the selected agent in a PTY.
  *   4. Bytes pump both ways. Resize observer sends {type:"resize"} text
  *      frames; tab-switch hooks send {type:"tabSwitch"} frames.
  *   5. PTY exits or WS closes -> we show "Session ended" with a restart
  *      button. We do NOT auto-reconnect (codex finding #8: auto-reconnect
- *      = burn fresh claude session every time).
+ *      = burn a fresh agent session every time).
  *
  * Keep this file dependency-free. xterm.js + xterm-addon-fit are loaded
  * via <script src> tags in sidepanel.html (window.Terminal, window.FitAddon).
@@ -30,15 +30,39 @@
     return;
   }
 
+  const DEFAULT_AGENT = 'codex';
+  const AGENTS = {
+    codex: {
+      key: 'codex',
+      displayName: 'Codex CLI',
+      installTitle: 'Codex CLI not found',
+      installUrl: 'https://help.openai.com/en/articles/11096431-openai-codex-cli-getting-started',
+      installText: 'OpenAI Codex CLI guide',
+      hint: 'Real PTY. Real terminal. Codex by default.',
+    },
+    claude: {
+      key: 'claude',
+      displayName: 'Claude Code',
+      installTitle: 'Claude Code not found',
+      installUrl: 'https://docs.anthropic.com/en/docs/claude-code',
+      installText: 'Claude Code docs',
+      hint: 'Real PTY. Real terminal. Claude Code.',
+    },
+  };
+
   const els = {
     bootstrap: document.getElementById('terminal-bootstrap'),
     bootstrapStatus: document.getElementById('terminal-bootstrap-status'),
+    bootstrapHint: document.getElementById('terminal-bootstrap-hint'),
     installCard: document.getElementById('terminal-install-card'),
+    installTitle: document.getElementById('terminal-install-title'),
+    installLink: document.getElementById('terminal-install-link'),
     installRetry: document.getElementById('terminal-install-retry'),
     mount: document.getElementById('terminal-mount'),
     ended: document.getElementById('terminal-ended'),
     restart: document.getElementById('terminal-restart'),
     restartNow: document.getElementById('terminal-restart-now'),
+    agentButtons: Array.from(document.querySelectorAll('[data-terminal-agent]')),
   };
 
   /** State machine. */
@@ -47,7 +71,7 @@
     CONNECTING: 'connecting',
     LIVE: 'live',
     ENDED: 'ended',
-    NO_CLAUDE: 'no-claude',
+    NO_AGENT: 'no-agent',
     RECONNECTING: 'reconnecting',  // v1.44 Commit 3 — re-attach loop active
   };
   let state = STATE.IDLE;
@@ -57,8 +81,8 @@
   let ws = null;
   /**
    * Sticky abort flag for tryAutoConnect's polling loop. Set when we
-   * receive an unrecoverable signal (auth invalid → 401, claude not
-   * found, fatal server error) so the loop doesn't keep retrying and
+   * receive an unrecoverable signal (auth invalid → 401, selected agent
+   * not found, fatal server error) so the loop doesn't keep retrying and
    * spamming the user with the same failure message every 2s. Cleared
    * by forceRestart() so the user can re-enter the polling loop after
    * fixing whatever was wrong.
@@ -104,11 +128,46 @@
    */
   let keepaliveInterval = null;
   const KEEPALIVE_INTERVAL_MS = 25000;
+  let currentAgent = loadAgent();
+
+  function loadAgent() {
+    try {
+      const saved = localStorage.getItem('gstackTerminalAgent');
+      return AGENTS[saved] ? saved : DEFAULT_AGENT;
+    } catch {
+      return DEFAULT_AGENT;
+    }
+  }
+
+  function saveAgent(agent) {
+    try { localStorage.setItem('gstackTerminalAgent', agent); } catch {}
+  }
+
+  function getAgent() {
+    return AGENTS[currentAgent] || AGENTS[DEFAULT_AGENT];
+  }
+
+  function updateAgentControls() {
+    const agent = getAgent();
+    for (const btn of els.agentButtons) {
+      const active = btn.dataset.terminalAgent === agent.key;
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (els.bootstrapHint) els.bootstrapHint.textContent = agent.hint;
+    if (els.installTitle) els.installTitle.textContent = agent.installTitle;
+    if (els.installLink) {
+      els.installLink.href = agent.installUrl;
+      els.installLink.textContent = agent.installText;
+    }
+    if (els.restartNow) els.restartNow.title = 'Restart ' + agent.displayName + ' session';
+  }
 
   function show(el) { el.style.display = ''; }
   function hide(el) { el.style.display = 'none'; }
 
   function setState(next, opts = {}) {
+    updateAgentControls();
+    const agent = getAgent();
     state = next;
     switch (next) {
       case STATE.IDLE:
@@ -116,14 +175,14 @@
         hide(els.installCard);
         hide(els.mount);
         hide(els.ended);
-        els.bootstrapStatus.textContent = opts.message || 'Press any key to start Claude Code.';
+        els.bootstrapStatus.textContent = opts.message || ('Press any key to start ' + agent.displayName + '.');
         break;
       case STATE.CONNECTING:
         show(els.bootstrap);
         hide(els.installCard);
         hide(els.mount);
         hide(els.ended);
-        els.bootstrapStatus.textContent = 'Connecting...';
+        els.bootstrapStatus.textContent = 'Connecting ' + agent.displayName + '...';
         break;
       case STATE.LIVE:
         hide(els.bootstrap);
@@ -137,7 +196,7 @@
         hide(els.mount);
         show(els.ended);
         break;
-      case STATE.NO_CLAUDE:
+      case STATE.NO_AGENT:
         show(els.bootstrap);
         show(els.installCard);
         hide(els.mount);
@@ -305,7 +364,7 @@
     setState(STATE.LIVE);
     ensureXterm();
     nextBinaryIsReplay = false;
-    ws = new WebSocket(`ws://127.0.0.1:${terminalPort}/ws`, [`gstack-pty.${attachToken}`]);
+    ws = new WebSocket('ws://127.0.0.1:' + terminalPort + '/ws?agent=' + encodeURIComponent(currentAgent), [`gstack-pty.${attachToken}`]);
     ws.binaryType = 'arraybuffer';
 
     ws.addEventListener('open', () => {
@@ -332,8 +391,8 @@
             nextBinaryIsReplay = true;
             return;
           }
-          if (msg.type === 'error' && msg.code === 'CLAUDE_NOT_FOUND') {
-            setState(STATE.NO_CLAUDE);
+          if (msg.type === 'error' && (msg.code === 'CLAUDE_NOT_FOUND' || msg.code === 'CODEX_NOT_FOUND')) {
+            setState(STATE.NO_AGENT);
             try { ws.close(); } catch {}
             return;
           }
@@ -376,9 +435,9 @@
     });
   }
 
-  async function checkClaudeAvailable(terminalPort) {
+  async function checkAgentAvailable(terminalPort, agentKey = currentAgent) {
     try {
-      const resp = await fetch(`http://127.0.0.1:${terminalPort}/claude-available`, {
+      const resp = await fetch('http://127.0.0.1:' + terminalPort + '/agent-available?agent=' + encodeURIComponent(agentKey), {
         credentials: 'include',
       });
       if (!resp.ok) return { available: false };
@@ -461,7 +520,7 @@
   /**
    * Inject a string into the live PTY (the same way a real keystroke would).
    * Used by the toolbar's Cleanup button and the Inspector's "Send to Code"
-   * action so the user can drive claude from outside-the-keyboard surfaces.
+   * action so the user can drive the selected agent from outside-the-keyboard surfaces.
    * Returns true if the bytes went out, false if no live session.
    *
    * IMPORTANT (D6): this function stays SYNCHRONOUS and SCAN-FREE. Page-
@@ -579,10 +638,10 @@
     // Expose for sidepanel.js pagehide handler — see Commit 2C wiring.
     try { window.gstackPtySession = currentSessionId; } catch {}
 
-    // Pre-flight: does claude even exist on PATH?
-    const claudeStatus = await checkClaudeAvailable(terminalPort);
-    if (!claudeStatus.available) {
-      setState(STATE.NO_CLAUDE);
+    // Pre-flight: does the selected agent exist on PATH?
+    const agentStatus = await checkAgentAvailable(terminalPort);
+    if (!agentStatus.available) {
+      setState(STATE.NO_AGENT);
       return;
     }
 
@@ -599,14 +658,14 @@
     // SameSite=Strict don't survive the jump from server.ts:34567 to the
     // agent's random port from a chrome-extension origin, so cookies
     // alone weren't reliable.
-    ws = new WebSocket(`ws://127.0.0.1:${terminalPort}/ws`, [`gstack-pty.${attachToken}`]);
+    ws = new WebSocket('ws://127.0.0.1:' + terminalPort + '/ws?agent=' + encodeURIComponent(currentAgent), [`gstack-pty.${attachToken}`]);
     ws.binaryType = 'arraybuffer';
 
     ws.addEventListener('open', () => {
       try {
         ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
       } catch {}
-      // Push a fresh tab snapshot so claude's tabs.json is populated by
+      // Push a fresh tab snapshot so the agent's tabs.json is populated by
       // the time the lazy spawn finishes booting. Background.js exposes
       // the snapshot helper via chrome.runtime; we ask for it here and
       // forward whatever comes back.
@@ -624,7 +683,7 @@
           }
         });
       } catch {}
-      // v1.44 eager spawn: send {type:"start"} so the agent boots claude
+      // v1.44 eager spawn: send {type:"start"} so the agent boots
       // without requiring the user to type a keystroke. Pre-v1.44 the
       // lazy-binary-spawn pattern made forceRestart look stuck for ~2-3s
       // until the user pressed any key.
@@ -646,8 +705,8 @@
         // ping frames trigger an immediate pong reply.
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'error' && msg.code === 'CLAUDE_NOT_FOUND') {
-            setState(STATE.NO_CLAUDE);
+          if (msg.type === 'error' && (msg.code === 'CLAUDE_NOT_FOUND' || msg.code === 'CODEX_NOT_FOUND')) {
+            setState(STATE.NO_AGENT);
             try { ws.close(); } catch {}
             return;
           }
@@ -671,9 +730,9 @@
         clearInterval(keepaliveInterval);
         keepaliveInterval = null;
       }
-      if (state === STATE.NO_CLAUDE) return;
+      if (state === STATE.NO_AGENT) return;
       // v1.44 Commit 3 — re-attach loop on transient close. Clean codes
-      // (1000 = pty exited, 4001 = intentional restart, 4404 = no-claude)
+      // (1000 = pty exited, 4001 = intentional restart, 4404 = no-agent)
       // skip the loop and fall through to ENDED. Any other code
       // (1006 abnormal, 1001 going-away) is a candidate for re-attach
       // within the 60s server-side detach window, provided we still
@@ -733,7 +792,7 @@
     // Re-arm the auto-connect loop in case a prior auth failure stuck the
     // sticky flag — explicit user action is the cleared-flag signal.
     autoConnectAborted = false;
-    setState(STATE.IDLE, { message: 'Restarting Claude Code...' });
+    setState(STATE.IDLE, { message: 'Restarting ' + getAgent().displayName + '...' });
 
     const serverPort = getServerPort();
     const authToken = getAuthToken();
@@ -812,16 +871,16 @@
     currentSessionId = sessionId || null;
     try { window.gstackPtySession = currentSessionId; } catch {}
 
-    // Pre-flight: claude still on PATH?
-    const claudeStatus = await checkClaudeAvailable(terminalPort);
-    if (!claudeStatus.available) {
-      setState(STATE.NO_CLAUDE);
+    // Pre-flight: selected agent still on PATH?
+    const agentStatus = await checkAgentAvailable(terminalPort);
+    if (!agentStatus.available) {
+      setState(STATE.NO_AGENT);
       return;
     }
 
     setState(STATE.LIVE);
     ensureXterm();
-    ws = new WebSocket(`ws://127.0.0.1:${terminalPort}/ws`, [`gstack-pty.${token}`]);
+    ws = new WebSocket('ws://127.0.0.1:' + terminalPort + '/ws?agent=' + encodeURIComponent(currentAgent), [`gstack-pty.${token}`]);
     ws.binaryType = 'arraybuffer';
 
     ws.addEventListener('open', () => {
@@ -842,7 +901,7 @@
           }
         });
       } catch {}
-      // Eager spawn — fresh claude prompt visible without user keystroke.
+      // Eager spawn — fresh agent prompt visible without user keystroke.
       try { ws.send(JSON.stringify({ type: 'start' })); } catch {}
       if (keepaliveInterval) clearInterval(keepaliveInterval);
       keepaliveInterval = setInterval(() => {
@@ -855,8 +914,8 @@
       if (typeof ev.data === 'string') {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'error' && msg.code === 'CLAUDE_NOT_FOUND') {
-            setState(STATE.NO_CLAUDE);
+          if (msg.type === 'error' && (msg.code === 'CLAUDE_NOT_FOUND' || msg.code === 'CODEX_NOT_FOUND')) {
+            setState(STATE.NO_AGENT);
             try { ws.close(); } catch {}
             return;
           }
@@ -877,9 +936,9 @@
         clearInterval(keepaliveInterval);
         keepaliveInterval = null;
       }
-      if (state === STATE.NO_CLAUDE) return;
+      if (state === STATE.NO_AGENT) return;
       // v1.44 Commit 3 — re-attach loop on transient close. Clean codes
-      // (1000 = pty exited, 4001 = intentional restart, 4404 = no-claude)
+      // (1000 = pty exited, 4001 = intentional restart, 4404 = no-agent)
       // skip the loop and fall through to ENDED. Any other code
       // (1006 abnormal, 1001 going-away) is a candidate for re-attach
       // within the 60s server-side detach window, provided we still
@@ -915,11 +974,22 @@
   }
 
   function init() {
-    setState(STATE.IDLE, { message: 'Starting Claude Code...' });
+    updateAgentControls();
+    setState(STATE.IDLE, { message: 'Starting ' + getAgent().displayName + '...' });
+
+    for (const btn of els.agentButtons) {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.terminalAgent;
+        if (!AGENTS[next] || next === currentAgent) return;
+        currentAgent = next;
+        saveAgent(next);
+        forceRestart();
+      });
+    }
 
     els.installRetry?.addEventListener('click', () => {
-      // Re-probe claude on PATH, then try a connect.
-      setState(STATE.IDLE, { message: 'Starting Claude Code...' });
+      // Re-probe the selected agent on PATH, then try a connect.
+      setState(STATE.IDLE, { message: 'Starting ' + getAgent().displayName + '...' });
       tryAutoConnect();
     });
 
@@ -927,14 +997,14 @@
     //   - els.restart lives inside the ENDED state card (visible only after
     //     a session has ended).
     //   - els.restartNow lives in the always-visible toolbar (lets the user
-    //     force a fresh claude mid-session without waiting for it to exit).
+    //     force a fresh agent mid-session without waiting for it to exit).
     els.restart?.addEventListener('click', forceRestart);
     els.restartNow?.addEventListener('click', forceRestart);
 
 
     // Live browser-tab state. background.js → sidepanel.js → us. We
     // forward over the live PTY WebSocket; terminal-agent.ts writes
-    // <stateDir>/active-tab.json + <stateDir>/tabs.json so claude can
+    // <stateDir>/active-tab.json + <stateDir>/tabs.json so the agent can
     // always read the current tab landscape.
     document.addEventListener('gstack:tab-state', (ev) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;

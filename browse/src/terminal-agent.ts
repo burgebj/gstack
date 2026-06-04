@@ -1,5 +1,5 @@
 /**
- * Terminal Agent — PTY-backed Claude Code terminal for the gstack browser
+ * Terminal Agent — PTY-backed coding-agent terminal for the gstack browser
  * sidebar. Translates the phoenix gbrowser PTY (cmd/gbd/terminal.go) into
  * Bun, with a few changes informed by codex's outside-voice review:
  *
@@ -11,8 +11,8 @@
  *    target.
  *  - Cookie-based auth via /internal/grant from the parent server, not a
  *    token in /health.
- *  - Lazy spawn: claude PTY is not spawned until the WS receives its first
- *    data frame. Sidebar opens that never type don't burn a claude session.
+ *  - Lazy spawn: the selected agent PTY is not spawned until the WS receives
+ *    its first data frame. Sidebar opens that never type don't burn a session.
  *  - PTY dies with WS close (one PTY per WS). v1.1 may add session
  *    survival; for v1 we match phoenix's lifecycle.
  *
@@ -82,6 +82,7 @@ export interface PtySession {
   cols: number;
   rows: number;
   cookie: string;
+  agent: TerminalAgentName;
   /**
    * Current attached websocket. Swapped on re-attach (Commit 3): when a new
    * WS upgrade matches this session's sessionId, the old liveWs is gone
@@ -113,13 +114,13 @@ export interface PtySession {
    * single binary frame (prefixed with the v1.44 reset sequence) so the
    * user sees their last screen of output. Frame boundaries preserve UTF-8
    * + ANSI-CSI boundaries because each frame is the exact buffer that
-   * spawnClaude's on-data callback emitted.
+   * spawnAgent's on-data callback emitted.
    */
   ringBuffer: Buffer[];
   ringBufferBytes: number;
   /**
-   * Tracks whether the PTY is currently in xterm alt-screen mode. claude's
-   * TUI enters alt-screen (CSI ?1049h) during tool calls and exits (CSI
+   * Tracks whether the PTY is currently in xterm alt-screen mode. Agent
+   * TUIs enter alt-screen (CSI ?1049h) during tool calls and exit (CSI
    * ?1049l) when returning to the main prompt. On re-attach, the replay
    * prelude must re-enter alt-screen if the original PTY left it active,
    * otherwise the replay renders against the main screen and the cursor
@@ -151,7 +152,7 @@ const KEEPALIVE_INTERVAL_MS = parseInt(
 
 /**
  * Commit 3 scrollback ring buffer cap. 1 MB is enough for a full screen
- * of dense claude output (including a recent tool result), small enough
+ * of dense agent output (including a recent tool result), small enough
  * that a worst-case 10 detached sessions only cost ~10 MB of RSS.
  * Env-overridable so e2e tests can verify eviction without writing 1 MB
  * of fixture data per assertion.
@@ -178,7 +179,7 @@ const DETACH_WINDOW_MS = parseInt(
  * Append a frame to a session's ring buffer, evicting oldest frames if
  * the total byte count exceeds RING_BUFFER_MAX_BYTES. Eviction is at
  * frame boundaries (one PTY write = one frame), so we never cut a
- * multi-byte UTF-8 sequence or a partial ANSI CSI in half — claude's
+ * multi-byte UTF-8 sequence or a partial ANSI CSI in half — the agent's
  * on-data callback emits coherent frames.
  *
  * Side effect: scans the appended chunk for alt-screen enter/exit
@@ -229,44 +230,98 @@ export function buildReplayPayload(session: PtySession): Buffer {
 
 const sessions = new WeakMap<any, PtySession>(); // ws -> session
 
-/** Find claude on PATH. */
-function findClaude(): string | null {
+type TerminalAgentName = 'codex' | 'claude';
+
+interface TerminalAgentConfig {
+  name: TerminalAgentName;
+  displayName: string;
+  binary: string;
+  installUrl: string;
+  missingCode: string;
+  fallbackPaths: string[];
+}
+
+interface ResolvedAgentCommand {
+  command: string;
+  args: string[];
+  override: boolean;
+}
+
+const DEFAULT_TERMINAL_AGENT: TerminalAgentName = 'codex';
+const AGENTS: Record<TerminalAgentName, TerminalAgentConfig> = {
+  codex: {
+    name: 'codex',
+    displayName: 'Codex CLI',
+    binary: 'codex',
+    installUrl: 'https://help.openai.com/en/articles/11096431-openai-codex-cli-getting-started',
+    missingCode: 'CODEX_NOT_FOUND',
+    fallbackPaths: [
+      '/opt/homebrew/bin/codex',
+      '/usr/local/bin/codex',
+      path.join(process.env.HOME || '', '.local/bin/codex'),
+      path.join(process.env.HOME || '', '.bun/bin/codex'),
+      path.join(process.env.HOME || '', '.npm-global/bin/codex'),
+    ],
+  },
+  claude: {
+    name: 'claude',
+    displayName: 'Claude Code',
+    binary: 'claude',
+    installUrl: 'https://docs.anthropic.com/en/docs/claude-code',
+    missingCode: 'CLAUDE_NOT_FOUND',
+    fallbackPaths: [
+      '/opt/homebrew/bin/claude',
+      '/usr/local/bin/claude',
+      path.join(process.env.HOME || '', '.local/bin/claude'),
+      path.join(process.env.HOME || '', '.bun/bin/claude'),
+      path.join(process.env.HOME || '', '.npm-global/bin/claude'),
+    ],
+  },
+};
+
+function parseAgentName(raw: string | null | undefined): TerminalAgentName | null {
+  if (!raw) return DEFAULT_TERMINAL_AGENT;
+  return raw === 'codex' || raw === 'claude' ? raw : null;
+}
+
+/** Find the selected agent on PATH. */
+function findAgent(agentName: TerminalAgentName): ResolvedAgentCommand | null {
   // Test-only override. Lets the integration tests spawn /bin/bash instead
-  // of requiring claude to be installed on every CI runner. NEVER read in
+  // of requiring a coding-agent CLI on every CI runner. NEVER read in
   // production (sidebar UI). Documented in browse/test/terminal-agent-integration.test.ts.
   const override = process.env.BROWSE_TERMINAL_BINARY;
-  if (override && fs.existsSync(override)) return override;
+  if (override && fs.existsSync(override)) {
+    return { command: override, args: [], override: true };
+  }
+
+  const agent = AGENTS[agentName];
   // Bun.which is sync and respects PATH. Falls back to a small list of
   // common install locations if PATH is stripped (e.g., launched from
   // Conductor with a minimal env).
-  const which = (Bun as any).which?.('claude');
-  if (which) return which;
-  const candidates = [
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude',
-    `${process.env.HOME}/.local/bin/claude`,
-    `${process.env.HOME}/.bun/bin/claude`,
-    `${process.env.HOME}/.npm-global/bin/claude`,
-  ];
-  for (const c of candidates) {
-    try { fs.accessSync(c, fs.constants.X_OK); return c; } catch {}
+  const which = (Bun as any).which?.(agent.binary);
+  if (which) return { command: which, args: [], override: false };
+  for (const c of agent.fallbackPaths) {
+    try { fs.accessSync(c, fs.constants.X_OK); return { command: c, args: [], override: false }; } catch {}
   }
   return null;
 }
 
-/** Probe + persist claude availability for the bootstrap card. */
-function writeClaudeAvailable(): void {
+/** Probe + persist selected-agent availability for the bootstrap card. */
+function writeAgentAvailable(agentName: TerminalAgentName): void {
   const stateDir = path.dirname(STATE_FILE);
   try { mkdirSecure(stateDir); } catch {}
-  const found = findClaude();
+  const agent = AGENTS[agentName];
+  const found = findAgent(agentName);
   const status = {
+    agent: agent.name,
+    displayName: agent.displayName,
     available: !!found,
-    path: found || undefined,
-    install_url: 'https://docs.anthropic.com/en/docs/claude-code',
+    path: found?.command || undefined,
+    install_url: agent.installUrl,
     checked_at: new Date().toISOString(),
   };
-  const target = path.join(stateDir, 'claude-available.json');
-  const tmp = path.join(stateDir, `.tmp-claude-${process.pid}`);
+  const target = path.join(stateDir, agent.name + '-available.json');
+  const tmp = path.join(stateDir, '.tmp-' + agent.name + '-' + process.pid);
   try {
     writeSecureFile(tmp, JSON.stringify(status, null, 2));
     fs.renameSync(tmp, target);
@@ -276,27 +331,21 @@ function writeClaudeAvailable(): void {
 }
 
 /**
- * System-prompt hint passed to claude via --append-system-prompt. Tells
- * claude what tab-awareness affordances exist in this session so it
- * doesn't have to discover them by trial. The user can override anything
- * here just by saying so — system prompt is a soft hint, not a contract.
- *
- * Two paths claude has:
- *   1. Read live state from <stateDir>/tabs.json + active-tab.json
- *      (updated continuously by the gstack browser extension).
- *   2. Run $B tab, $B tabs, $B tab-each <command> to act on tabs. The
- *      tab-each helper fans a single command across every open tab and
- *      returns per-tab results as JSON.
+ * System-prompt hint passed to Claude via --append-system-prompt. Tells
+ * the agent what tab-awareness affordances exist in this session so it
+ * does not have to discover them by trial.
  */
-function buildTabAwarenessHint(stateDir: string): string {
+function buildTabAwarenessHint(stateDir: string, agentName: TerminalAgentName): string {
   const tabsFile = path.join(stateDir, 'tabs.json');
   const activeFile = path.join(stateDir, 'active-tab.json');
+  const agent = AGENTS[agentName];
   return [
     'You are running inside the gstack browser sidebar with live access to the user\'s browser tabs.',
+    'Active terminal agent: ' + agent.displayName + '.',
     '',
     'Tab state files (kept fresh automatically by the extension):',
-    `  ${tabsFile}        — all open tabs (id, url, title, active, pinned)`,
-    `  ${activeFile}    — the currently active tab`,
+    '  ' + tabsFile + '        — all open tabs (id, url, title, active, pinned)',
+    '  ' + activeFile + '    — the currently active tab',
     'Read these any time the user asks about "tabs", "the current page", or anything multi-tab. Do NOT shell out to $B tabs just to learn what\'s open — read the file.',
     '',
     'Tab manipulation commands (via $B):',
@@ -310,19 +359,25 @@ function buildTabAwarenessHint(stateDir: string): string {
     '  $B tab-each text            — pull clean text from every tab',
     '  $B tab-each title           — list every tab\'s title',
     '',
-    'You\'re in a real terminal with a real PTY — slash commands, /resume, ANSI colors all work as in a normal claude session.',
+    'You\'re in a real terminal with a real PTY. Use the normal interactive commands available in this agent CLI.',
   ].join('\n');
 }
 
-/** Spawn claude in a PTY. Returns null if claude not on PATH. */
-function spawnClaude(cols: number, rows: number, onData: (chunk: Buffer) => void) {
-  const claudePath = findClaude();
-  if (!claudePath) return null;
+function buildAgentArgs(agentName: TerminalAgentName, resolved: ResolvedAgentCommand, tabHint: string): string[] {
+  if (resolved.override) return resolved.args;
+  if (agentName === 'claude') return ['--append-system-prompt', tabHint];
+  return resolved.args;
+}
 
-  // Match phoenix env so claude knows which browse server to talk to and
-  // doesn't try to autostart its own. BROWSE_HEADED=1 keeps the existing
-  // headed-mode browser; BROWSE_NO_AUTOSTART prevents claude's gstack
-  // tooling from racing to spawn another server.
+/** Spawn the selected coding agent in a PTY. Returns null if the CLI is not on PATH. */
+function spawnAgent(agentName: TerminalAgentName, cols: number, rows: number, onData: (chunk: Buffer) => void) {
+  const resolved = findAgent(agentName);
+  if (!resolved) return null;
+
+  // Match phoenix env so the agent knows which browse server to talk to and
+  // does not try to autostart its own. BROWSE_HEADED=1 keeps the existing
+  // headed-mode browser; BROWSE_NO_AUTOSTART prevents gstack tooling from
+  // racing to spawn another server.
   const env: Record<string, string> = {
     ...process.env as any,
     BROWSE_PORT: String(BROWSE_SERVER_PORT),
@@ -333,15 +388,14 @@ function spawnClaude(cols: number, rows: number, onData: (chunk: Buffer) => void
     COLORTERM: 'truecolor',
   };
 
-  // --append-system-prompt is the right injection surface (per `claude --help`):
-  // it gets appended to the model's system prompt, so claude treats this as
-  // contextual guidance, not a user message. Don't use a leading PTY write
-  // for this — that would show up as if the user typed the hint, polluting
-  // the visible transcript.
+  // Claude supports hidden context through --append-system-prompt. Codex CLI
+  // does not expose an equivalent interactive flag in 'codex --help', so it
+  // starts clean instead of receiving a visible first user prompt.
   const stateDir = path.dirname(STATE_FILE);
-  const tabHint = buildTabAwarenessHint(stateDir);
+  const tabHint = buildTabAwarenessHint(stateDir, agentName);
+  const args = buildAgentArgs(agentName, resolved, tabHint);
 
-  const proc = (Bun as any).spawn([claudePath, '--append-system-prompt', tabHint], {
+  const proc = (Bun as any).spawn([resolved.command, ...args], {
     terminal: {
       rows,
       cols,
@@ -429,19 +483,15 @@ async function internalHandler<T>(
 }
 
 /**
- * Spawn the claude PTY for a session if it hasn't been spawned yet.
+ * Spawn the selected PTY for a session if it has not been spawned yet.
  * Used by both the legacy binary-frame spawn trigger and the v1.44 explicit
- * `{type:"start"}` text-frame trigger. Idempotent on `session.spawned`.
- *
- * Returns true if claude is now running, false if spawn failed (e.g. claude
- * binary not on PATH). On failure, the caller is expected to have already
- * surfaced the error to the client (or will via the next frame).
+ * {type:"start"} text-frame trigger. Idempotent on session.spawned.
  */
 function maybeSpawnPty(ws: any, session: PtySession): boolean {
   if (session.spawned) return true;
   session.spawned = true;
   let leftover = Buffer.alloc(0);
-  const proc = spawnClaude(session.cols, session.rows, (chunk) => {
+  const proc = spawnAgent(session.agent, session.cols, session.rows, (chunk) => {
     const combined = Buffer.concat([leftover, Buffer.from(chunk)]);
     // UTF-8 boundary detection (issue #1272). Look back at most 3 bytes
     // for the start of an incomplete multibyte sequence and defer it.
@@ -457,11 +507,6 @@ function maybeSpawnPty(ws: any, session: PtySession): boolean {
     const flush = combined.slice(0, safeEnd);
     leftover = combined.slice(safeEnd);
     if (flush.length) {
-      // Always record into the ring buffer (Commit 3) so re-attach can
-      // replay. session.liveWs is what changes across re-attaches — we
-      // close over `session`, not the original `ws`, so the write always
-      // goes to whichever ws is currently attached (or is skipped when
-      // detached and liveWs is null).
       appendToRingBuffer(session, flush);
       if (session.liveWs) {
         try { session.liveWs.sendBinary(flush); } catch {}
@@ -469,13 +514,17 @@ function maybeSpawnPty(ws: any, session: PtySession): boolean {
     }
   });
   if (!proc) {
+    const selected = AGENTS[session.agent];
     try {
       ws.send(JSON.stringify({
         type: 'error',
-        code: 'CLAUDE_NOT_FOUND',
-        message: 'claude CLI not on PATH. Install: https://docs.anthropic.com/en/docs/claude-code',
+        code: selected.missingCode,
+        agent: selected.name,
+        displayName: selected.displayName,
+        installUrl: selected.installUrl,
+        message: selected.displayName + ' not on PATH. Install: ' + selected.installUrl,
       }));
-      ws.close(4404, 'claude not found');
+      ws.close(4404, selected.name + ' not found');
     } catch {}
     return false;
   }
@@ -545,7 +594,7 @@ function buildServer() {
 
       // /internal/healthz — liveness probe used by the v1.44 watchdog.
       // Returns this agent's pid + gen + active session count without
-      // touching claude binary lookup (which can fail for non-process
+      // touching agent binary lookup (which can fail for non-process
       // reasons and isn't a useful liveness signal). GET — no body to parse,
       // so it stays on the bare checkInternalAuth gate.
       if (url.pathname === '/internal/healthz' && req.method === 'GET') {
@@ -558,11 +607,35 @@ function buildServer() {
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
 
-      // /claude-available — bootstrap card hits this when user clicks "I installed it".
+      // /agent-available — bootstrap card hits this when user clicks "I installed it".
+      if (url.pathname === '/agent-available' && req.method === 'GET') {
+        const agentName = parseAgentName(url.searchParams.get('agent'));
+        if (!agentName) {
+          return new Response(JSON.stringify({ error: 'unknown agent' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        writeAgentAvailable(agentName);
+        const selected = AGENTS[agentName];
+        const found = findAgent(agentName);
+        return new Response(JSON.stringify({
+          agent: selected.name,
+          displayName: selected.displayName,
+          available: !!found,
+          path: found?.command,
+          install_url: selected.installUrl,
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      // /claude-available — backwards-compatible route for old sidepanels.
       if (url.pathname === '/claude-available' && req.method === 'GET') {
-        writeClaudeAvailable();
-        const found = findClaude();
-        return new Response(JSON.stringify({ available: !!found, path: found }), {
+        writeAgentAvailable('claude');
+        const found = findAgent('claude');
+        return new Response(JSON.stringify({ available: !!found, path: found?.command }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -590,6 +663,11 @@ function buildServer() {
         }
         if (EXTENSION_ID && origin !== `chrome-extension://${EXTENSION_ID}`) {
           return new Response('forbidden origin', { status: 403 });
+        }
+
+        const agentName = parseAgentName(url.searchParams.get('agent'));
+        if (!agentName) {
+          return new Response('unknown agent', { status: 400 });
         }
 
         // Try Sec-WebSocket-Protocol first. Format: a single token, possibly
@@ -633,7 +711,7 @@ function buildServer() {
         // lookups can find it.
         const sessionId = validTokens.get(token) ?? null;
         const upgraded = server.upgrade(req, {
-          data: { cookie: token, sessionId },
+          data: { cookie: token, sessionId, agent: agentName },
           // Echo the protocol back so the browser accepts the upgrade.
           // Required when the client sends Sec-WebSocket-Protocol — the
           // server MUST select one of the offered protocols, otherwise
@@ -648,7 +726,7 @@ function buildServer() {
 
     websocket: {
       /**
-       * Spawn the claude PTY for `session` if it hasn't been spawned yet.
+       * Spawn the selected agent PTY for `session` if it hasn't been spawned yet.
        * Called from both message paths: the legacy binary-frame trigger
        * (any keystroke) AND the v1.44 explicit `{type:"start"}` trigger
        * (forceRestart sends this on every fresh WS to get an eager prompt
@@ -658,10 +736,11 @@ function buildServer() {
       open(ws) {
         const sessionId = (ws.data as any)?.sessionId ?? null;
         const cookie = (ws.data as any)?.cookie || '';
+        const agentName = (ws.data as any)?.agent || DEFAULT_TERMINAL_AGENT;
 
         // Commit 3 re-attach: if this sessionId already has a detached
         // PtySession in sessionsById, REPLACE its liveWs ref and replay
-        // the ring buffer. The PTY process is unchanged — claude keeps
+        // the ring buffer. The PTY process is unchanged — the agent keeps
         // running through the wifi blip / panel-suspend cycle.
         if (sessionId) {
           const existing = sessionsById.get(sessionId);
@@ -673,6 +752,7 @@ function buildServer() {
             existing.detached = false;
             existing.liveWs = ws;
             existing.cookie = cookie;
+            if (!existing.agent) existing.agent = agentName;
             // Re-bind the WS-keyed map so resize/close/message handlers
             // can still find this session via the new ws.
             sessions.set(ws, existing);
@@ -695,6 +775,7 @@ function buildServer() {
           cols: 80,
           rows: 24,
           cookie,
+          agent: agentName,
           liveWs: ws,
           sessionId,
           spawned: false,
@@ -728,6 +809,7 @@ function buildServer() {
             cols: 80,
             rows: 24,
             cookie: (ws.data as any)?.cookie || '',
+            agent: (ws.data as any)?.agent || DEFAULT_TERMINAL_AGENT,
             liveWs: ws,
             sessionId: (ws.data as any)?.sessionId ?? null,
             spawned: false,
@@ -775,7 +857,7 @@ function buildServer() {
           }
           if (msg?.type === 'start') {
             // v1.44 explicit spawn trigger. forceRestart sends this
-            // immediately on every fresh WS so claude boots without the
+            // immediately on every fresh WS so the selected agent boots without the
             // user having to type a keystroke (pre-v1.44, the lazy-binary
             // spawn made restart look stuck until the user typed). No-op
             // if already spawned.
@@ -786,7 +868,7 @@ function buildServer() {
           return;
         }
 
-        // Binary input. Lazy-spawn claude on the first byte if `start`
+        // Binary input. Lazy-spawn the selected agent on the first byte if `start`
         // wasn't sent first. Both paths land in the same maybeSpawnPty
         // helper for behavior parity.
         if (!session.spawned) {
@@ -815,9 +897,9 @@ function buildServer() {
         }
 
         // Commit 3 detach state machine. If the close was intentional
-        // (code 4001 = restart, 4404 = no-claude error), dispose
+        // (code 4001 = restart, 4404 = no-agent error), dispose
         // immediately — there's no value in keeping the PTY alive.
-        // Otherwise enter the detach window: claude keeps running, the
+        // Otherwise enter the detach window: the agent keeps running, the
         // ring buffer keeps accumulating, and a re-attach with the same
         // sessionId within DETACH_WINDOW_MS picks back up. If the timer
         // fires without a re-attach, the session is disposed normally.
@@ -850,13 +932,13 @@ function buildServer() {
 }
 
 /**
- * Tab-switch helper: write the active tab to a state file (claude reads it)
+ * Tab-switch helper: write the active tab to a state file (the agent reads it)
  * and notify the parent server so its activeTabId stays synced. Skips
  * chrome:// and chrome-extension:// internal pages.
  */
 /**
  * Live tab snapshot. Writes <stateDir>/tabs.json (full list) and updates
- * <stateDir>/active-tab.json (current active). claude can read these any
+ * <stateDir>/active-tab.json (current active). the agent can read these any
  * time without invoking $B tabs — saves a round-trip when the model just
  * needs to check the landscape before deciding what to do.
  */
@@ -894,7 +976,7 @@ function handleTabState(msg: {
   }
 
   // active-tab.json — single active tab. Skip chrome-internal pages so
-  // claude doesn't see chrome:// or chrome-extension:// URLs as
+  // the agent doesn't see chrome:// or chrome-extension:// URLs as
   // "current target."
   const active = msg.active;
   if (active && active.url && !active.url.startsWith('chrome://') && !active.url.startsWith('chrome-extension://')) {
@@ -958,7 +1040,7 @@ function readBrowseToken(): string {
 
 // Boot.
 function main() {
-  writeClaudeAvailable();
+  writeAgentAvailable(DEFAULT_TERMINAL_AGENT);
   const server = buildServer();
   const port = (server as any).port || (server as any).address?.port;
   if (!port) {
